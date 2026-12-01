@@ -814,7 +814,19 @@ mod_eval_feedback_server <- function(id, assessment_data, record_id, data_dict) 
 
       # Sort ascending so lowest-scoring items appear at bottom
       chart_df <- chart_df[order(chart_df$norm_pos), ]
-      chart_df$label <- factor(chart_df$label, levels = chart_df$label)
+      # The y-axis order is set by the factor's level order, so the levels must
+      # be unique. Two items can share a display label (e.g. both strip down to
+      # "22"), which made factor(levels = chart_df$label) error with
+      # "factor level [22] is duplicated" and crash the whole chart. Disambiguate
+      # duplicate labels with trailing zero-width spaces: unique as factor
+      # levels, visually identical on the axis (full text stays in the hover).
+      uniq_label <- as.character(chart_df$label)
+      dup <- duplicated(uniq_label)
+      while (any(dup)) {
+        uniq_label[dup] <- paste0(uniq_label[dup], "​")
+        dup <- duplicated(uniq_label)
+      }
+      chart_df$label <- factor(uniq_label, levels = uniq_label)
 
       n_items <- nrow(chart_df)
       height  <- max(180, n_items * 38 + 90)
