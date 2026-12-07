@@ -56,12 +56,26 @@ mod_miles_rating_ui <- function(id) {
 #'                   this resident. When supplied, a progression chart
 #'                   (\code{milestone_trajectory_svg()}) is shown above each
 #'                   milestone. Defaults to \code{reactive(NULL)} (no chart).
+#' @param reset_key optional reactive identifying who is being rated (e.g. the
+#'                  resident's record id). When it changes, the module clears
+#'                  its ratings and re-seeds from \code{initial_scores}, exactly
+#'                  as it does on a period change. Apps that rate several
+#'                  residents in one session (coach.dash) must supply it;
+#'                  otherwise ratings carry over from one resident to the next
+#'                  when both are in the same period. Defaults to
+#'                  \code{reactive(NULL)} (single-resident apps such as ind.dash).
+#' @param complete_text optional message shown once every milestone is rated.
+#'                      Defaults to the self-eval wording, which says the scores
+#'                      were auto-saved; apps that save only on submit should
+#'                      pass their own text.
 #' @export
 mod_miles_rating_server <- function(id, period,
                                     prev_scores    = shiny::reactive(NULL),
                                     initial_scores = shiny::reactive(NULL),
                                     initial_descs  = shiny::reactive(NULL),
-                                    trajectory     = shiny::reactive(NULL)) {
+                                    trajectory     = shiny::reactive(NULL),
+                                    reset_key      = shiny::reactive(NULL),
+                                    complete_text  = NULL) {
   moduleServer(id, function(input, output, session) {
     ns <- session$ns
 
@@ -119,7 +133,8 @@ mod_miles_rating_server <- function(id, period,
       setIdx   = 1L,   # current domain index
       imgIdx   = 1L,   # current image within domain
       selections  = list(),   # key → integer 1-9
-      descriptions = list()   # key → character
+      descriptions = list(),  # key → character
+      editing  = FALSE        # TRUE while changing a rating after all are rated
     )
 
     # ── Prefill from saved data ─────────────────────────────────────────────
@@ -134,19 +149,26 @@ mod_miles_rating_server <- function(id, period,
       if (is.null(pv) || !nzchar(pv)) return()
       init <- tryCatch(initial_scores(), error = function(e) NULL)
       id_init <- tryCatch(initial_descs(),  error = function(e) NULL)
-      # Re-seed whenever the period changes; skip if we've already seeded this
-      # period and nothing new arrived.
-      tag <- paste0(pv, "|",
+      rk <- tryCatch(reset_key(), error = function(e) NULL)
+      rk <- if (is.null(rk) || length(rk) == 0) "" else as.character(rk[[1]])
+      # Re-seed whenever the person or period changes; skip if we've already
+      # seeded this person + period and nothing new arrived. The reset key
+      # must be part of the tag: two residents in the same period with the
+      # same number of saved ratings (e.g. none yet) otherwise produce the
+      # same tag, and the first resident's ratings stay on screen for the
+      # second (coach.dash, Dec 2026).
+      tag <- paste0(rk, "|", pv, "|",
                     length(init %||% list()), "|",
                     length(id_init %||% list()))
       if (isTRUE(identical(tag, seeded_for()))) return()
       seeded_for(tag)
-      # On period change, clear prior session state so we don't carry
-      # selections across periods.
+      # On person/period change, clear prior session state so we don't carry
+      # selections across residents or periods.
       state$selections  <- list()
       state$descriptions <- list()
       state$setIdx <- 1L
       state$imgIdx <- 1L
+      state$editing <- FALSE
       if (is.list(init)) {
         for (k in names(init)) {
           v <- suppressWarnings(as.integer(init[[k]]))
@@ -187,6 +209,10 @@ mod_miles_rating_server <- function(id, period,
         nzchar(trimws(state$descriptions[[k]] %||% "")), logical(1)))
     })
 
+    # The image + score buttons show while rating, and again after everything
+    # is rated if the user reopens an item from the dot map.
+    showEditor <- reactive(!allComplete() || isTRUE(state$editing))
+
     # ── Navigate to a specific key ──────────────────────────────────────────
     .goToKey <- function(key) {
       parts <- strsplit(key, "_")[[1]]
@@ -211,14 +237,21 @@ mod_miles_rating_server <- function(id, period,
       req(uiState() == "active")
       n_rated <- sum(allKeys %in% names(state$selections))
 
-      if (allComplete()) {
-        return(div(
-          class = "d-flex align-items-center gap-2 mb-3 py-2 px-3",
+      # When everything is rated, show the success banner but keep the dot map
+      # below it so any rating can still be reopened and changed. (Before
+      # Dec 2026 the map was replaced by the banner, leaving no way back.)
+      complete <- allComplete()
+      editing  <- isTRUE(state$editing)
+      done_banner <- if (complete) {
+        msg <- complete_text %||%
+          paste0("All ", length(allKeys), " milestones rated \u2014 your scores have been auto-saved.")
+        div(
+          class = "d-flex align-items-center gap-2 mb-2 py-2 px-3",
           style = "background:var(--roundsui-success-tint, #E7F6EC); border-radius:8px; border:1px solid var(--roundsui-success, #16A34A);",
           tags$i(class = "bi bi-check-circle-fill", style = "color:var(--roundsui-success, #16A34A); font-size:1.1rem;"),
           tags$span(style = "font-weight:700; color:var(--roundsui-success, #16A34A); font-size:0.88rem;",
-                    paste0("All ", length(allKeys), " milestones rated \u2014 your scores have been auto-saved."))
-        ))
+                    msg)
+        )
       }
 
       domain_blocks <- lapply(names(imageSets), function(d) {
@@ -229,7 +262,8 @@ mod_miles_rating_server <- function(id, period,
         dots <- lapply(seq_along(keys_d), function(j) {
           k     <- keys_d[j]
           done  <- rated_d[j]
-          is_this <- isTRUE(k == curKey())
+          # Once all are rated, only highlight the item being edited.
+          is_this <- isTRUE(k == curKey()) && (!complete || editing)
           bg    <- if (is_this) "var(--roundsui-accent, #3355D8)"
                    else if (done) "var(--roundsui-success, #16A34A)"
                    else "var(--roundsui-border, #E2E5EC)"
@@ -255,6 +289,15 @@ mod_miles_rating_server <- function(id, period,
         )
       })
 
+      if (complete) {
+        return(div(class = "mb-3",
+          done_banner,
+          tags$div(style = "font-size:0.75rem; color:var(--roundsui-ink-muted, #5B6472); margin:0 0 4px;",
+                   "To change a rating, click its dot."),
+          div(class = "d-flex flex-wrap", domain_blocks)
+        ))
+      }
+
       pct <- round(100 * n_rated / totalN)
       div(class = "mb-3",
         div(class = "d-flex justify-content-between align-items-center mb-1",
@@ -275,7 +318,7 @@ mod_miles_rating_server <- function(id, period,
     # ── Main image + score buttons ──────────────────────────────────────────
     output$mainContent <- renderUI({
       if (uiState() == "none") return(div("Select a period to begin."))
-      req(allComplete() == FALSE)   # hide image when all done (map shows the success msg)
+      req(showEditor())   # hidden once all are rated, unless a rating was reopened
 
       key <- curKey()
       sel <- state$selections[[key]]
@@ -373,7 +416,7 @@ mod_miles_rating_server <- function(id, period,
 
     # Image rendering (reactive to current image file)
     output$milestoneImage <- renderUI({
-      req(uiState() == "active", !allComplete())
+      req(uiState() == "active", showEditor())
       img_file <- curImgFile()
 
       # addResourcePath("milestones", ...) is registered in the app's global.R
@@ -438,7 +481,7 @@ mod_miles_rating_server <- function(id, period,
 
     # ── Navigation buttons ──────────────────────────────────────────────────
     output$navigationButtons <- renderUI({
-      req(uiState() == "active", !allComplete())
+      req(uiState() == "active", showEditor())
       key <- curKey()
       sel <- state$selections[[key]]
       pv  <- period()
@@ -452,6 +495,18 @@ mod_miles_rating_server <- function(id, period,
       # Is there a previous item?
       cur_pos  <- which(allKeys == key)
       has_prev <- length(cur_pos) > 0 && cur_pos > 1
+
+      # Reopened after everything was rated: offer "Done" instead of
+      # "skip to unrated" (there is nothing unrated to skip to).
+      if (isTRUE(state$editing) && all(allKeys %in% names(state$selections))) {
+        return(div(class = "d-flex gap-2 mt-3",
+          actionButton(ns("done_edit"),
+                       label = tagList(tags$i(class = "bi bi-check2 me-1"), "Done changing"),
+                       class = paste("btn btn-sm",
+                                     if (disable_nxt) "btn-outline-secondary disabled"
+                                     else "btn-outline-primary"))
+        ))
+      }
 
       div(class = "d-flex gap-2 mt-3",
         if (has_prev)
@@ -496,6 +551,25 @@ mod_miles_rating_server <- function(id, period,
       if (nzchar(trimws(ce %||% "")))
         state$descriptions[[key]] <- trimws(ce)
       .goToKey(input$jump_to)
+      # After everything is rated, a dot click reopens that item for changes.
+      if (isTRUE(isolate(allComplete()))) state$editing <- TRUE
+    })
+
+    # ── Done changing (closes a reopened item) ───────────────────────────────
+    observeEvent(input$done_edit, {
+      key <- isolate(curKey())
+      sel <- isolate(state$selections[[key]])
+      pv  <- isolate(period())
+      thr <- thresholds[[pv]]
+      ce  <- isolate(cur_explanation())
+      needs_exp <- !is.null(sel) && !is.null(thr) && sel >= thr
+      if (nzchar(trimws(ce %||% "")))
+        state$descriptions[[key]] <- trimws(ce)
+      else if (needs_exp) {
+        showNotification("Please briefly justify this rating before moving on.", type = "warning")
+        return()
+      }
+      state$editing <- FALSE
     })
 
     # ── Previous button ───────────────────────────────────────────────────────

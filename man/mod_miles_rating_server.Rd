@@ -10,7 +10,9 @@ mod_miles_rating_server(
   prev_scores = shiny::reactive(NULL),
   initial_scores = shiny::reactive(NULL),
   initial_descs = shiny::reactive(NULL),
-  trajectory = shiny::reactive(NULL)
+  trajectory = shiny::reactive(NULL),
+  reset_key = shiny::reactive(NULL),
+  complete_text = NULL
 )
 }
 \arguments{
@@ -40,6 +42,20 @@ copy) and \code{history} from \code{milestone_history()} for
 this resident. When supplied, a progression chart
 (\code{milestone_trajectory_svg()}) is shown above each
 milestone. Defaults to \code{reactive(NULL)} (no chart).}
+
+\item{reset_key}{optional reactive identifying who is being rated (e.g. the
+resident's record id). When it changes, the module clears
+its ratings and re-seeds from \code{initial_scores}, exactly
+as it does on a period change. Apps that rate several
+residents in one session (coach.dash) must supply it;
+otherwise ratings carry over from one resident to the next
+when both are in the same period. Defaults to
+\code{reactive(NULL)} (single-resident apps such as ind.dash).}
+
+\item{complete_text}{optional message shown once every milestone is rated.
+Defaults to the self-eval wording, which says the scores
+were auto-saved; apps that save only on submit should
+pass their own text.}
 }
 \description{
 Presents all 22 ACGME milestones one at a time with a clickable dot-map
