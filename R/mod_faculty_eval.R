@@ -42,7 +42,15 @@ NULL
       token = token, content = "record",
       action = "export", format = "json", type = "flat",
       records = as.character(record_id),
-      fields  = "record_id,redcap_repeat_instrument,redcap_repeat_instance",
+      # Scope to the instrument's form so REDCap returns its repeat-instance
+      # rows; request only record_id as a field. The structural columns
+      # (redcap_repeat_instrument/redcap_repeat_instance) come back
+      # automatically and must NOT be named in `fields` — REDCap rejects them
+      # there with a 400 ("values in the parameter 'fields' are not valid").
+      # `fields = "record_id"` alone would return only the record's
+      # non-repeating base row, missing every instance and wrongly yielding 1.
+      forms   = instrument,
+      fields  = "record_id",
       rawOrLabel = "raw", rawOrLabelHeaders = "raw",
       exportCheckboxLabel = "false", exportSurveyFields = "false",
       exportDataAccessGroups = "false", returnFormat = "json"
