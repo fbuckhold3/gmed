@@ -368,10 +368,12 @@ mod_faculty_eval_server <- function(id, rdm_data, resident_id, faculty_roster_r,
     eval_type_rv <- reactiveVal(NULL)     # "attending" | "fellow"
     fac_results  <- reactiveVal(NULL)     # current search hits
     saved_rot    <- reactiveVal("")       # att_rot saved across step transitions
+    submitting   <- reactiveVal(FALSE)    # re-entry guard: one REDCap write per eval
 
     reset_form <- function() {
       sel_faculty(NULL); eval_type_rv(NULL)
       fac_results(NULL); saved_rot(""); eval_step("search")
+      submitting(FALSE)   # re-arm the latched submit guard for the next eval
     }
 
     # ── Summary strip ─────────────────────────────────────────────────────────
@@ -776,7 +778,14 @@ mod_faculty_eval_server <- function(id, rdm_data, resident_id, faculty_roster_r,
               actionButton(ns("back_to_form2"), "Back",
                            class = "btn btn-outline-secondary btn-sm"),
               actionButton(ns("submit_eval"), "Submit Evaluation",
-                           class = "btn btn-success btn-sm"))
+                           class = "btn btn-success btn-sm",
+                           # Disable + relabel the instant it is pressed, before
+                           # the (process-blocking) write, so a stuck/slow submit
+                           # cannot be re-clicked into duplicate records. Shiny
+                           # still registers this first click; the server guard
+                           # (submitting) is the authoritative backstop. The
+                           # error path re-enables this via shinyjs::runjs.
+                           onclick = "this.disabled=true; this.innerText='Submitting…';"))
         ))
       }
 
@@ -821,7 +830,7 @@ mod_faculty_eval_server <- function(id, rdm_data, resident_id, faculty_roster_r,
     # ── Back buttons ──────────────────────────────────────────────────────────
     observeEvent(input$back_to_search, { reset_form() })
     observeEvent(input$back_to_form1,  { eval_step("form1") })
-    observeEvent(input$back_to_form2,  { eval_step("form2") })
+    observeEvent(input$back_to_form2,  { submitting(FALSE); eval_step("form2") })
 
     # ── Continue from form1 ───────────────────────────────────────────────────
     observeEvent(input$continue_form1, {
@@ -860,6 +869,14 @@ mod_faculty_eval_server <- function(id, rdm_data, resident_id, faculty_roster_r,
     })
 
     # ── Submit from form3 ─────────────────────────────────────────────────────
+    # The Submit button disables itself client-side on press (its onclick), so
+    # any path that stops before a successful write must re-enable it or it
+    # stays stuck on "Submitting…".
+    reenable_submit <- function() {
+      shinyjs::runjs(sprintf(
+        "var b=document.getElementById('%s'); if(b){b.disabled=false; b.innerText='Submit Evaluation';}",
+        session$ns("submit_eval")))
+    }
     observeEvent(input$submit_eval, {
       is_short <- saved_rot() %in% c("4", "5", "6", "11")
       req_rate <- c("att_overall",
@@ -870,6 +887,7 @@ mod_faculty_eval_server <- function(id, rdm_data, resident_id, faculty_roster_r,
       all_req  <- c(req_rate, req_sel)
       missing  <- all_req[sapply(all_req, function(f) is.null(input[[f]]) || input[[f]] == "")]
       if (length(missing) > 0) {
+        reenable_submit()
         showNotification("Please answer all questions before submitting", type = "warning"); return()
       }
       do_submit()
@@ -877,6 +895,25 @@ mod_faculty_eval_server <- function(id, rdm_data, resident_id, faculty_roster_r,
 
     # ── Core submission ───────────────────────────────────────────────────────
     do_submit <- function() {
+      # Re-entry guard, latched. .fe_submit_eval() does a live REDCap export
+      # + POST (two round-trips) and blocks the (single-threaded) Shiny
+      # process the whole time; the form only advances to "done" once it
+      # returns. Repeated Submit presses in that window -- common when REDCap
+      # is slow, or when the write succeeds but the UI never reaches "done"
+      # -- each recomputed the next repeat instance and wrote another
+      # duplicate faculty_evaluation record (Tony Pham: 21 identical rows for
+      # one attending; earlier Abbas Hoteit -> Adam Fritz "2x"). The old
+      # guard reset on every exit, so it only blocked true re-entrancy (which
+      # single-threaded Shiny never produces), not these across-flush
+      # replays. Now the guard LATCHES: set TRUE here, left TRUE on success
+      # (cleared only when the form is reset or navigated away -- reset_form,
+      # Back), and reset to FALSE on error so a genuinely failed submit can
+      # still be retried. The Submit button is also disabled client-side the
+      # instant it is pressed (its onclick), because a server-side disable
+      # would not flush until after the blocking write.
+      if (isTRUE(submitting())) return(invisible())
+      submitting(TRUE)
+
       fac   <- sel_faculty()
       etype <- eval_type_rv()
       info  <- pgy_info()
@@ -926,6 +963,8 @@ mod_faculty_eval_server <- function(id, rdm_data, resident_id, faculty_roster_r,
 
         eval_step("done")
       }, error = function(e) {
+        submitting(FALSE)   # genuine failure -> allow a retry
+        reenable_submit()   # onclick disabled it client-side
         showNotification(paste("Submission failed:", e$message), type = "error", duration = 8)
       })
     }
