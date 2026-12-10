@@ -2,28 +2,24 @@
 % Please edit documentation in R/theme_manager.R
 \name{gmed_colors}
 \alias{gmed_colors}
-\title{GMED Color Palette ("Clinical Instrument", Restrained)}
+\title{GMED Color Palette (deprecated; bridges to roundsui)}
 \usage{
 gmed_colors()
 }
 \value{
-Named list of gmed brand colors
+Named list of colors (old gmed field names, roundsui values)
 }
 \description{
-Institution-neutral color palette for gmed applications — a cyan primary
-(a vitals-monitor trace, not generic SaaS blue) with a warm coral accent
-reserved for actions and emphasis, so semantic status colors
-(success/warning/danger) don't compete with the accent for attention.
-}
-\details{
-Field names are unchanged from the previous SSM-branded palette (only
-\code{accent_blue} becomes \code{accent}, since it's no longer blue) so existing
-call sites keep working with just a new function name. See
-\code{\link{ssm_colors}} for the deprecated SSM-branded alias.
+gmed's own palette is being retired in favor of roundsui's "Ward Notes"
+tokens. This keeps the old field names so existing callers keep working,
+but every value now comes from \code{roundsui::roundsui_colors()}: the
+old teal/cyan/coral brand colors all map to the single roundsui accent,
+status and neutral fields map to their roundsui equivalents. New code
+should call \code{roundsui::roundsui_colors()} directly.
 }
 \examples{
 \dontrun{
 colors <- gmed_colors()
-colors$primary  # "#0c5860"
+colors$primary  # "#3355D8" (roundsui accent)
 }
 }

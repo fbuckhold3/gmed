@@ -20,7 +20,7 @@
 #            Uses a faculty roster reactive (loaded via FAC_TOKEN by the
 #            caller). Submits directly to REDCap via the params below.
 
-#' @importFrom shiny NS tagList singleton tags HTML uiOutput div textInput fluidRow column selectInput textAreaInput actionButton moduleServer reactiveVal reactive req renderUI showNotification observeEvent
+#' @importFrom shiny NS tagList singleton tags HTML uiOutput div textInput fluidRow column selectInput textAreaInput actionButton moduleServer reactiveVal reactive req renderUI showNotification observeEvent isolate
 #' @importFrom plotly plot_ly layout add_trace renderPlotly plotlyOutput
 NULL
 
@@ -176,8 +176,16 @@ NULL
 
 # ── Rating question UI (namespaced for Shiny modules) ────────────────────────
 # Buttons set a hidden input via feRate() JS; server reads input[[field]].
-.fe_rating_q <- function(ns, field, label, left_lbl, right_lbl) {
+# `value` pre-selects a button on (re-)render — needed so the chosen rating
+# survives a step change / Back navigation (Issue 1). When supplied, the matching
+# button is highlighted inline, the hidden input is pre-filled, and a small init
+# script re-runs feRate() so the server-side input[[field]] is re-established
+# after the renderUI rebuild. When not supplied, the init script clears any
+# lingering server value (so a prior eval can't leak into a fresh one).
+.fe_rating_q <- function(ns, field, label, left_lbl, right_lbl, value = NULL) {
   nid <- ns(field)
+  sel <- suppressWarnings(as.integer(value))
+  if (length(sel) != 1 || is.na(sel) || sel < 1L || sel > 5L) sel <- NA_integer_
   div(
     class = "mb-4",
     tags$p(label, style = "font-weight:600; font-size:0.88rem; color:#2d3748; margin-bottom:8px;"),
@@ -187,20 +195,35 @@ NULL
       div(style = "font-size:0.7rem; color:#888; flex:0 0 auto; max-width:100px;", left_lbl),
       div(
         style = "display:flex; gap:6px; flex:1; justify-content:center;",
-        lapply(1:5, function(i)
+        lapply(1:5, function(i) {
+          on <- !is.na(sel) && i == sel
           tags$button(
             type = "button", id = paste0(nid, "_b", i),
-            style = "width:36px; height:36px; border-radius:50%; border:2px solid #dde5ed;
-                     background:white; font-weight:700; font-size:0.82rem; cursor:pointer;
-                     transition:all 0.15s ease; padding:0; line-height:1;",
+            style = paste0(
+              "width:36px; height:36px; border-radius:50%; font-weight:700;",
+              "font-size:0.82rem; cursor:pointer; transition:all 0.15s ease;",
+              "padding:0; line-height:1;",
+              if (on)
+                "border:2px solid var(--roundsui-accent, #3355D8);
+                 background:var(--roundsui-accent, #3355D8); color:white;"
+              else
+                "border:2px solid #dde5ed; background:white; color:#2d3748;"
+            ),
             onclick = sprintf("feRate('%s',%d)", nid, i),
             as.character(i)
           )
-        )
+        })
       ),
       div(style = "font-size:0.7rem; color:#888; flex:0 0 auto; max-width:100px; text-align:right;", right_lbl)
     ),
-    tags$input(type = "hidden", id = nid, name = nid, value = "")
+    tags$input(type = "hidden", id = nid, name = nid,
+               value = if (!is.na(sel)) as.character(sel) else ""),
+    # Re-establish (or clear) the server-side value after renderUI rebuilds the
+    # hidden input. feRate() both styles the buttons and calls Shiny.setInputValue.
+    tags$script(HTML(sprintf(
+      "setTimeout(function(){ if(window.feRate){ feRate('%s', %s); } }, 0);",
+      nid, if (!is.na(sel)) as.character(sel) else "''"
+    )))
   )
 }
 
@@ -377,11 +400,51 @@ mod_faculty_eval_server <- function(id, rdm_data, resident_id, faculty_roster_r,
     fac_results  <- reactiveVal(NULL)     # current search hits
     saved_rot    <- reactiveVal("")       # att_rot saved across step transitions
     submitting   <- reactiveVal(FALSE)    # re-entry guard: one REDCap write per eval
+    form_vals    <- reactiveVal(list())   # field snapshot preserved across steps (Issue 1)
+    last_eval    <- reactiveVal(NULL)     # name/date of the most recent submit (done screen)
+
+    # Fields whose typed/selected value must survive a step change or Back. Custom
+    # rating buttons set their value via Shiny.setInputValue (not a Shiny binding),
+    # so they can linger server-side; the real bindings (selects/textareas) reset
+    # to empty when renderUI rebuilds them. Snapshotting covers both uniformly.
+    .fe_form_fields <- c(
+      "fell_eval", "att_rot", "plus", "delta",
+      "approachability", "respect", "bedside_manner", "time_teaching",
+      "ques_clin_des", "autonomy", "feedback", "organ",
+      "att_ext_tea", "att_give_feed", "eval_done_q", "att_overall"
+    )
+    .fe_rate_fields <- c(
+      "approachability", "respect", "bedside_manner", "time_teaching",
+      "ques_clin_des", "autonomy", "feedback", "organ", "att_overall"
+    )
+
+    # Capture the current step's inputs into form_vals before we navigate away.
+    # Runs inside observeEvent handlers (reactively isolated), so reading inputs
+    # here does not create extra triggers. Only non-NULL inputs overwrite, so a
+    # field not present in the current step keeps its earlier snapshot.
+    snapshot_form <- function() {
+      vals <- form_vals()
+      for (f in .fe_form_fields) {
+        v <- input[[f]]
+        if (!is.null(v)) vals[[f]] <- v
+      }
+      form_vals(vals)
+    }
 
     reset_form <- function() {
       sel_faculty(NULL); eval_type_rv(NULL)
       fac_results(NULL); saved_rot(""); eval_step("search")
       submitting(FALSE)   # re-arm the latched submit guard for the next eval
+      form_vals(list())   # drop the preserved field snapshot
+      # Clear lingering custom-rating server values so a prior eval's ratings
+      # can't leak into the next one (the hidden inputs aren't Shiny bindings,
+      # so removing them from the DOM does not reset input[[field]]).
+      shinyjs::runjs(paste0(
+        "if(window.Shiny){",
+        paste0(sprintf("Shiny.setInputValue('%s','');", vapply(.fe_rate_fields, ns, character(1))),
+               collapse = ""),
+        "}"
+      ))
     }
 
     # ── Summary strip ─────────────────────────────────────────────────────────
@@ -519,10 +582,17 @@ mod_faculty_eval_server <- function(id, rdm_data, resident_id, faculty_roster_r,
                       "No faculty names recorded."))
       div(lapply(nms, function(nm) {
         cnt <- sum(df$fac_fell_name == nm, na.rm = TRUE)
-        tags$span(
+        # Clickable chip → opens the detail modal for this faculty member
+        # (Issue 2). jsonlite quotes the name safely (apostrophes, etc.).
+        tags$button(
+          type = "button",
+          title = "View submitted evaluation",
+          onclick = sprintf("Shiny.setInputValue('%s', %s, {priority:'event'})",
+                            ns("view_faculty"),
+                            jsonlite::toJSON(nm, auto_unbox = TRUE)),
           style = "display:inline-block; background:#e5eef0; color:var(--roundsui-accent, #3355D8);
-                   border-radius:20px; padding:4px 14px; font-size:0.8rem;
-                   font-weight:600; margin:3px;",
+                   border:none; border-radius:20px; padding:4px 14px; font-size:0.8rem;
+                   font-weight:600; margin:3px; cursor:pointer;",
           nm,
           if (cnt > 1) tags$span(
             style = "margin-left:5px; background:#a8d4d8; color:var(--roundsui-accent, #3355D8);
@@ -584,6 +654,10 @@ mod_faculty_eval_server <- function(id, rdm_data, resident_id, faculty_roster_r,
 
     output$eval_form <- renderUI({
       step <- eval_step()
+      # Preserved field values (Issue 1). Isolated so the form stays keyed on
+      # eval_step() alone — snapshot_form() writes form_vals in the same flush
+      # that changes the step, so the rebuild below already sees fresh values.
+      fv <- isolate(form_vals())
 
       # ── SEARCH ───────────────────────────────────────────────────────────────
       if (step == "search") {
@@ -670,18 +744,22 @@ mod_faculty_eval_server <- function(id, rdm_data, resident_id, faculty_roster_r,
                                         "As a consultant" = "1",
                                         "Inpatient service (cards, bronze, ICU)" = "2",
                                         "Consult service (ID, Nephro)" = "3",
-                                        "Outpatient rotation" = "4"))),
+                                        "Outpatient rotation" = "4"),
+                            selected = fv$fell_eval %||% "")),
 
           # Rotation (attendings only)
           if (!is.null(etype) && etype == "attending")
             div(class = "mb-3",
-                selectInput(ns("att_rot"), "Rotation:", choices = rot_choices)),
+                selectInput(ns("att_rot"), "Rotation:", choices = rot_choices,
+                            selected = fv$att_rot %||% "")),
 
           div(class = "mb-3",
               textAreaInput(ns("plus"), "What went well? (Plus)", rows = 3,
+                            value = fv$plus %||% "",
                             placeholder = "Positive aspects of working with this faculty member…")),
           div(class = "mb-3",
               textAreaInput(ns("delta"), "What could be improved? (Delta)", rows = 3,
+                            value = fv$delta %||% "",
                             placeholder = "Areas for improvement or development…")),
 
           div(class = "d-flex gap-2",
@@ -700,40 +778,46 @@ mod_faculty_eval_server <- function(id, rdm_data, resident_id, faculty_roster_r,
           tagList(
             .fe_rating_q(ns, "approachability",
                          "How approachable is the attending to address questions?",
-                         "Difficult / intimidating", "Easy to approach"),
+                         "Difficult / intimidating", "Easy to approach",
+                         value = fv$approachability),
             .fe_rating_q(ns, "ques_clin_des",
                          "Does the attending ask questions about your clinical decisions?",
-                         "Never", "Always"),
+                         "Never", "Always", value = fv$ques_clin_des),
             .fe_rating_q(ns, "feedback",
                          "The attending provided feedback that helped me improve",
-                         "Never", "Always — actionable")
+                         "Never", "Always — actionable", value = fv$feedback)
           )
         } else {
           tagList(
             .fe_rating_q(ns, "approachability",
                          "How approachable is the attending to address questions?",
-                         "Difficult / intimidating", "Easy to approach"),
+                         "Difficult / intimidating", "Easy to approach",
+                         value = fv$approachability),
             .fe_rating_q(ns, "respect",
                          "Is the attending respectful of all team members?",
-                         "Not respectful", "Consistently respectful"),
+                         "Not respectful", "Consistently respectful",
+                         value = fv$respect),
             .fe_rating_q(ns, "bedside_manner",
                          "Does the attending role model good bedside manner?",
-                         "Does not role model", "Consistently models"),
+                         "Does not role model", "Consistently models",
+                         value = fv$bedside_manner),
             .fe_rating_q(ns, "time_teaching",
                          "Does the attending ensure time for teaching?",
-                         "Never", "Always"),
+                         "Never", "Always", value = fv$time_teaching),
             .fe_rating_q(ns, "ques_clin_des",
                          "Does the attending ask questions about your clinical decisions?",
-                         "Never", "Always"),
+                         "Never", "Always", value = fv$ques_clin_des),
             .fe_rating_q(ns, "autonomy",
                          "The attending allowed me autonomy in clinical decision making",
-                         "Never allowed", "Consistently allowed"),
+                         "Never allowed", "Consistently allowed",
+                         value = fv$autonomy),
             .fe_rating_q(ns, "feedback",
                          "The attending provided feedback that helped me improve",
-                         "Never", "Always — actionable"),
+                         "Never", "Always — actionable", value = fv$feedback),
             .fe_rating_q(ns, "organ",
                          "Clinical sessions were organized",
-                         "Consistently disorganized", "Consistently organized")
+                         "Consistently disorganized", "Consistently organized",
+                         value = fv$organ)
           )
         }
         return(tagList(
@@ -761,7 +845,8 @@ mod_faculty_eval_server <- function(id, rdm_data, resident_id, faculty_roster_r,
                             choices = c("Choose…" = "",
                                         "Strongly agree" = "1", "Agree" = "2",
                                         "Neither agree nor disagree" = "3",
-                                        "Disagree" = "4", "Strongly disagree" = "5"))),
+                                        "Disagree" = "4", "Strongly disagree" = "5"),
+                            selected = fv$att_ext_tea %||% "")),
 
           div(class = "mb-3",
               selectInput(ns("att_give_feed"),
@@ -770,17 +855,20 @@ mod_faculty_eval_server <- function(id, rdm_data, resident_id, faculty_roster_r,
                                       "Verbal feedback only" = "1",
                                       "Written feedback only" = "2",
                                       "Both oral and written" = "3",
-                                      "I did not receive any feedback" = "4"))),
+                                      "I did not receive any feedback" = "4"),
+                          selected = fv$att_give_feed %||% "")),
 
           div(class = "mb-3",
               selectInput(ns("eval_done_q"),
                           "Do you know if the attending completed an evaluation for you?",
                           choices = c("Choose…" = "",
-                                      "Yes" = "1", "No" = "2", "I don’t know" = "3"))),
+                                      "Yes" = "1", "No" = "2", "I don’t know" = "3"),
+                          selected = fv$eval_done_q %||% "")),
 
           .fe_rating_q(ns, "att_overall",
                        "Overall teaching rating for this attending:",
-                       "Needs improvement", "Outstanding"),
+                       "Needs improvement", "Outstanding",
+                       value = fv$att_overall),
 
           div(class = "d-flex gap-2 mt-2",
               actionButton(ns("back_to_form2"), "Back",
@@ -799,13 +887,21 @@ mod_faculty_eval_server <- function(id, rdm_data, resident_id, faculty_roster_r,
 
       # ── DONE ─────────────────────────────────────────────────────────────────
       if (step == "done") {
+        le <- isolate(last_eval())
+        nm <- if (!is.null(le)) le$name else NULL
         return(div(
           class = "text-center py-4",
           tags$i(class = "bi bi-check-circle-fill",
                  style = "font-size:3rem; color:var(--roundsui-success, #16A34A);"),
           tags$h5(class = "mt-3 mb-1", "Evaluation Submitted!"),
-          tags$p(class = "text-muted mb-4", style = "font-size:0.88rem;",
-                 "Thank you for your feedback."),
+          if (!is.null(nm) && nzchar(nm))
+            tags$p(class = "mb-1", style = "font-size:0.95rem; font-weight:600;",
+                   "Your evaluation of ", tags$strong(nm), " has been saved.")
+          else
+            tags$p(class = "mb-1", style = "font-size:0.95rem; font-weight:600;",
+                   "Your evaluation has been saved."),
+          tags$p(class = "text-muted mb-4", style = "font-size:0.82rem;",
+                 "It now appears in your count above — click the faculty name to review it."),
           div(class = "d-flex gap-2 justify-content-center",
               actionButton(ns("eval_another"), "Evaluate Another",
                            class = "btn btn-primary btn-sm"),
@@ -836,9 +932,11 @@ mod_faculty_eval_server <- function(id, rdm_data, resident_id, faculty_roster_r,
     observeEvent(input$sel_fellow,    { eval_type_rv("fellow") })
 
     # ── Back buttons ──────────────────────────────────────────────────────────
+    # Snapshot the current step's values first so nothing visually resets when
+    # the target step re-renders (Issue 1). back_to_search abandons the eval.
     observeEvent(input$back_to_search, { reset_form() })
-    observeEvent(input$back_to_form1,  { eval_step("form1") })
-    observeEvent(input$back_to_form2,  { submitting(FALSE); eval_step("form2") })
+    observeEvent(input$back_to_form1,  { snapshot_form(); eval_step("form1") })
+    observeEvent(input$back_to_form2,  { snapshot_form(); submitting(FALSE); eval_step("form2") })
 
     # ── Continue from form1 ───────────────────────────────────────────────────
     observeEvent(input$continue_form1, {
@@ -855,6 +953,7 @@ mod_faculty_eval_server <- function(id, rdm_data, resident_id, faculty_roster_r,
         rot <- input$att_rot %||% ""
         if (!nzchar(rot)) { showNotification("Please select a rotation", type = "warning"); return() }
         saved_rot(rot)
+        snapshot_form()
         eval_step("form2")
       } else {
         if (is.null(input$fell_eval) || !nzchar(input$fell_eval))
@@ -873,6 +972,7 @@ mod_faculty_eval_server <- function(id, rdm_data, resident_id, faculty_roster_r,
       if (length(missing) > 0) {
         showNotification("Please answer all rating questions", type = "warning"); return()
       }
+      snapshot_form()
       eval_step("form3")
     })
 
@@ -958,16 +1058,25 @@ mod_faculty_eval_server <- function(id, rdm_data, resident_id, faculty_roster_r,
 
         sent <- .fe_submit_eval(rid, info$pgy, ed, redcap_url = redcap_url, rdm_token = rdm_token)
 
-        # Show it right away, without a full reload
-        new_row <- data.frame(
-          record_id              = as.character(rid),
-          redcap_repeat_instance = as.character(sent$redcap_repeat_instance),
-          fac_fell_name          = fac$fac_name,
-          fac_eval_date          = sent$fac_eval_date,
-          att_or_fell            = if (etype == "attending") "1" else "2",
+        # Show it right away, without a full reload. Build the session row from
+        # the full payload actually written (base fields + every answer in `ed`)
+        # so an eval submitted this session carries the same detail as a reloaded
+        # one — visible in the count/chips and inspectable via the detail modal
+        # (Issue 2).
+        new_row <- as.data.frame(
+          lapply(sent, function(x) if (is.null(x)) NA_character_ else as.character(x)),
           stringsAsFactors = FALSE
         )
         session_evals(dplyr::bind_rows(session_evals(), new_row))
+
+        # Unmistakable confirmation (Issue 3): a named success toast plus a
+        # named "done" screen, so a resident returning after a crash can see the
+        # eval saved (also now reflected in the summary count/chips above).
+        last_eval(list(name = fac$fac_name, date = sent$fac_eval_date))
+        showNotification(
+          paste0("Evaluation of ", fac$fac_name, " submitted."),
+          type = "message", duration = 5
+        )
 
         eval_step("done")
       }, error = function(e) {
@@ -1056,6 +1165,141 @@ mod_faculty_eval_server <- function(id, rdm_data, resident_id, faculty_roster_r,
       cand <- pend_candidate(); req(cand)
       shiny::removeModal(); pend_candidate(NULL)
       add_new_pending(cand$name, cand$type, cand$rot)
+    })
+
+    # ── Faculty detail modal (Issue 2) ──────────────────────────────────────────
+    # Click a faculty chip → show that member's submitted eval(s): date, rotation,
+    # Plus/Delta, rating answers and overall. Reads my_evals() (reloaded saved rows
+    # + this session's submissions), decoding coded answers to labels where known.
+    fe_rot_label <- function(code) {
+      code <- as.character(code %||% "")
+      if (!nzchar(code)) return(NA_character_)
+      hit <- names(rot_choices)[match(code, rot_choices)]
+      if (length(hit) == 0 || is.na(hit) || !nzchar(hit)) code else hit
+    }
+    fe_decode <- function(map, code) {
+      code <- as.character(code %||% "")
+      if (!nzchar(code)) return(NA_character_)
+      out <- unname(map[code])
+      if (is.na(out)) code else out
+    }
+    .fe_sel_maps <- list(
+      att_give_feed = c("1" = "Verbal feedback only", "2" = "Written feedback only",
+                        "3" = "Both oral and written", "4" = "No feedback received"),
+      eval_done     = c("1" = "Yes", "2" = "No", "3" = "Don't know"),
+      att_ext_tea   = c("1" = "Strongly agree", "2" = "Agree",
+                        "3" = "Neither agree nor disagree",
+                        "4" = "Disagree", "5" = "Strongly disagree"),
+      fell_eval     = c("1" = "As a consultant", "2" = "Inpatient service",
+                        "3" = "Consult service", "4" = "Outpatient rotation")
+    )
+    .fe_rate_labels <- c(
+      approachability = "Approachable for questions",
+      respect         = "Respectful of all team members",
+      bedside_manner  = "Role models bedside manner",
+      time_teaching   = "Ensures time for teaching",
+      ques_clin_des   = "Asks about clinical decisions",
+      autonomy        = "Allows autonomy",
+      feedback        = "Gives actionable feedback",
+      organ           = "Clinical sessions organized",
+      att_overall     = "Overall teaching rating"
+    )
+
+    fe_eval_detail <- function(row) {
+      g <- function(col) {
+        if (!col %in% names(row)) return(NA_character_)
+        v <- as.character(row[[col]][1])
+        if (is.na(v) || !nzchar(v)) NA_character_ else v
+      }
+      is_fellow <- identical(g("att_or_fell"), "2")
+      dt  <- g("fac_eval_date")
+      rot <- if (is_fellow) fe_decode(.fe_sel_maps$fell_eval, g("att_rot"))
+             else fe_rot_label(g("att_rot"))
+
+      meta <- tags$div(
+        style = "font-size:0.78rem; color:#64748b; margin-bottom:8px;",
+        if (!is.na(dt)) tags$span(tags$i(class = "bi bi-calendar3 me-1"), dt),
+        if (!is.na(rot)) tags$span(style = "margin-left:12px;",
+                                   tags$i(class = "bi bi-geo-alt me-1"), rot),
+        tags$span(style = "margin-left:12px;",
+                  if (is_fellow) "Fellow" else "Attending")
+      )
+
+      text_block <- function(lbl, val, color) {
+        if (is.na(val)) return(NULL)
+        tags$div(
+          style = "margin-bottom:8px;",
+          tags$div(style = paste0("font-size:0.72rem; font-weight:700; text-transform:uppercase;",
+                                  "letter-spacing:.05em; color:", color, ";"), lbl),
+          tags$div(style = "font-size:0.88rem; color:#2d3748; white-space:pre-wrap;", val)
+        )
+      }
+
+      # Rating rows (only those answered)
+      rate_rows <- Filter(Negate(is.null), lapply(names(.fe_rate_labels), function(f) {
+        v <- g(f)
+        if (is.na(v)) return(NULL)
+        tags$div(
+          style = "display:flex; justify-content:space-between; align-items:center;
+                   padding:3px 0; font-size:0.84rem;",
+          tags$span(style = "color:#475569;", unname(.fe_rate_labels[f])),
+          tags$span(style = "font-weight:700; color:var(--roundsui-accent, #3355D8);",
+                    paste0(v, " / 5"))
+        )
+      }))
+
+      # Decoded select answers (only those answered)
+      sel_specs <- list(
+        list(lbl = "Feedback given", val = fe_decode(.fe_sel_maps$att_give_feed, g("att_give_feed"))),
+        list(lbl = "Teaching outside rounds", val = fe_decode(.fe_sel_maps$att_ext_tea, g("att_ext_tea"))),
+        list(lbl = "Attending completed eval of you", val = fe_decode(.fe_sel_maps$eval_done, g("eval_done")))
+      )
+      sel_rows <- Filter(Negate(is.null), lapply(sel_specs, function(s) {
+        if (is.na(s$val)) return(NULL)
+        tags$div(
+          style = "display:flex; justify-content:space-between; align-items:center;
+                   padding:3px 0; font-size:0.84rem;",
+          tags$span(style = "color:#475569;", s$lbl),
+          tags$span(style = "font-weight:600; color:#2d3748;", s$val)
+        )
+      }))
+
+      tags$div(
+        class = "border rounded p-3 mb-3",
+        style = "background:#fff;",
+        meta,
+        text_block("Plus", g("plus"), "var(--roundsui-success, #16A34A)"),
+        text_block("Delta", g("delta"), "var(--roundsui-warning, #C2760A)"),
+        if (length(rate_rows) > 0) tagList(tags$hr(style = "margin:8px 0;"), rate_rows),
+        if (length(sel_rows) > 0)  tagList(tags$hr(style = "margin:8px 0;"), sel_rows)
+      )
+    }
+
+    observeEvent(input$view_faculty, {
+      nm <- input$view_faculty
+      req(nm, nzchar(nm))
+      df <- my_evals()
+      rows <- if (nrow(df) > 0 && "fac_fell_name" %in% names(df))
+                df[!is.na(df$fac_fell_name) & df$fac_fell_name == nm, , drop = FALSE]
+              else df[0, , drop = FALSE]
+      if (nrow(rows) == 0) {
+        showNotification("No evaluation details found for this faculty member.",
+                         type = "warning"); return()
+      }
+      if ("fac_eval_date" %in% names(rows)) {
+        ord <- order(suppressWarnings(as.Date(rows$fac_eval_date)),
+                     decreasing = TRUE, na.last = TRUE)
+        rows <- rows[ord, , drop = FALSE]
+      }
+      shiny::showModal(shiny::modalDialog(
+        title = tagList(tags$i(class = "bi bi-person-badge me-2"), nm),
+        size = "l", easyClose = TRUE,
+        footer = shiny::modalButton("Close"),
+        if (nrow(rows) > 1)
+          tags$p(class = "text-muted", style = "font-size:0.8rem;",
+                 paste0(nrow(rows), " evaluations submitted — most recent first.")),
+        lapply(seq_len(nrow(rows)), function(i) fe_eval_detail(rows[i, , drop = FALSE]))
+      ))
     })
 
     # ── Post-submission ───────────────────────────────────────────────────────
